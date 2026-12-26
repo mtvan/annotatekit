@@ -29,6 +29,23 @@ enum ElementScanner {
         return []
     }
 
+    /// The view of the topmost presented screen under `point`, in the window `candidates` scans.
+    /// Around a partial sheet that's its presenter.
+    static func frontScreen(at point: CGPoint, excluding overlay: UIWindow?) -> UIView? {
+        for window in appWindows(excluding: overlay) {
+            let local = window.convert(point, from: window.screen.coordinateSpace)
+            guard window.hitTest(local, with: nil) != nil else { continue }
+            var screens: [UIView] = []
+            var controller = window.rootViewController
+            while let current = controller {
+                if let view = current.viewIfLoaded, view.window === window { screens.append(view) }
+                controller = current.presentedViewController
+            }
+            return screens.last { $0.convert($0.bounds, to: window).containsPoint(local) } ?? window
+        }
+        return nil
+    }
+
     /// Labeled elements on the visible screen. Unfiltered; `ScreenOutline.normalized` cleans it up.
     static func outline(excluding overlay: UIWindow?, limit: Int = 600) -> [ScreenElement] {
         outlineScan(excluding: overlay, limit: limit).elements

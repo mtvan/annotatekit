@@ -503,9 +503,14 @@ final class AnnotateController {
         select(at: point)
     }
 
+    /// The `.annotatable()` views on the screen under `point`, without those a sheet covers.
+    private func registeredViews(at point: CGPoint) -> [RegisteredView] {
+        AnnotatableRegistry.shared.visible(in: bounds, front: ElementScanner.frontScreen(at: point, excluding: window))
+    }
+
     private func select(at point: CGPoint) {
         let candidates = ElementScanner.candidates(at: point, excluding: window)
-            + AnnotatableRegistry.shared.visible(in: bounds).map(\.candidate)
+            + registeredViews(at: point).map(\.candidate)
         let stack = SelectionStack(candidates: candidates, at: point, screenArea: bounds.area)
         // Spots come only from a hold; a tap on nothing distinct does nothing
         guard stack.current != nil else {
@@ -578,7 +583,7 @@ final class AnnotateController {
             kind: .point,
             anchor: AnnotationPoint(point),
             frame: AnnotationRect(spot),
-            source: SourceResolver.resolve(frame: spot, in: AnnotatableRegistry.shared.visible(in: bounds))
+            source: SourceResolver.resolve(frame: spot, in: registeredViews(at: point))
         )
         pin.nearbyText = ScreenOutline.nearbyText(for: spot, in: elements(for: currentScreen))
         pin.intent = .fix
@@ -1429,7 +1434,7 @@ final class AnnotateController {
         guard let position = annotations.firstIndex(where: { $0.id == id }) else { return }
         var pin = annotations[position]
         let center = CGPoint(x: drawn.midX, y: drawn.midY)
-        let registered = AnnotatableRegistry.shared.visible(in: bounds)
+        let registered = registeredViews(at: center)
         let candidates = ElementScanner.candidates(at: center, excluding: window) + registered.map(\.candidate)
         let enclosing = SelectionStack(candidates: candidates, at: center).candidates.first {
             $0.frame.encloses(drawn, tolerance: 6) && $0.frame.area < bounds.area * 0.4

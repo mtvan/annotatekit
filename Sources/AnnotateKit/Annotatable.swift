@@ -2,6 +2,8 @@
 // reports its screen frame and its `#filePath`/`#line` to an in-process registry; a pin on (or
 // inside) that view then carries the file and line. While it's off, tagged views do no geometry
 // work at all (one observed Bool), and outside DEBUG the modifier returns `self`.
+// Occlusion: views under a sheet or cover go on reporting their frames, so each registration also
+// holds an empty UIView, which tells whether it's in the front screen's hierarchy.
 // Public: View.annotatable(_:file:line:)
 
 #if canImport(SwiftUI)
@@ -38,7 +40,7 @@ final class AnnotatableRegistry {
     static let shared = AnnotatableRegistry()
 
     private(set) var isCollecting = false
-    @ObservationIgnored private var views: [UUID: RegisteredView] = [:]
+    @ObservationIgnored private var views: [UUID: (view: RegisteredView, marker: UIView)] = [:]
 
     func setCollecting(_ collecting: Bool) {
         guard collecting != isCollecting else { return }
@@ -46,17 +48,22 @@ final class AnnotatableRegistry {
         if !collecting { views.removeAll() }
     }
 
-    func update(_ token: UUID, view: RegisteredView) {
-        views[token] = view
+    func update(_ token: UUID, view: RegisteredView, marker: UIView) {
+        views[token] = (view, marker)
     }
 
     func remove(_ token: UUID) {
         views[token] = nil
     }
 
-    /// Registrations that are at least partly on screen.
-    func visible(in bounds: CGRect) -> [RegisteredView] {
-        views.values.filter { $0.frame.clipped(to: bounds).area > 0 }
+    /// Registrations that are at least partly on screen and inside `front`, the topmost screen at the
+    /// pin (`ElementScanner.frontScreen`). Without that, a small view under a sheet would win over the
+    /// sheet's own, larger one.
+    func visible(in bounds: CGRect, front: UIView?) -> [RegisteredView] {
+        guard let front else { return [] }
+        return views.values
+            .filter { $0.view.frame.clipped(to: bounds).area > 0 && $0.marker.isDescendant(of: front) }
+            .map(\.view)
     }
 }
 
@@ -65,6 +72,7 @@ private struct AnnotatableModifier: ViewModifier {
     let file: String
     let line: Int
     @State private var token = UUID()
+    @State private var marker = MarkerHolder()
 
     func body(content: Content) -> some View {
         content.background {
@@ -74,13 +82,36 @@ private struct AnnotatableModifier: ViewModifier {
                         .onAppear { register(proxy.frame(in: .global)) }
                         .onChange(of: proxy.frame(in: .global)) { _, frame in register(frame) }
                         .onDisappear { AnnotatableRegistry.shared.remove(token) }
+                        // No size: it's only there to be found in the view hierarchy
+                        .background { Marker(view: marker.view).frame(width: 0, height: 0) }
                 }
             }
         }
     }
 
     private func register(_ frame: CGRect) {
-        AnnotatableRegistry.shared.update(token, view: RegisteredView(name: name, frame: frame, file: file, line: line))
+        AnnotatableRegistry.shared.update(
+            token,
+            view: RegisteredView(name: name, frame: frame, file: file, line: line),
+            marker: marker.view
+        )
     }
+}
+
+/// Keeps one marker per tagged view, made only once annotate mode first needs it.
+@MainActor
+private final class MarkerHolder {
+    lazy var view: UIView = {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        return view
+    }()
+}
+
+private struct Marker: UIViewRepresentable {
+    let view: UIView
+
+    func makeUIView(context: Context) -> UIView { view }
+    func updateUIView(_ uiView: UIView, context: Context) {}
 }
 #endif

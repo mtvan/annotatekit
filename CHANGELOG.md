@@ -21,6 +21,8 @@ Changes in this fork ([mtvan/annotatekit](https://github.com/mtvan/annotatekit))
 ### Fixed
 - On an unfolded iPhone Duo the frozen screen and its pins were drawn 58 pt left and 24 pt up from
   the real screen, so a note could name the wrong view.
+- A note on a sheet or cover could carry the file and line of an `.annotatable()` view hidden under
+  it. Only views on the topmost screen at the pin count now.
 
 ## [1.0.0] - 2026-11-03
 
