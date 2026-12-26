@@ -136,7 +136,9 @@ final class OverlayHostingController: UIHostingController<OverlayRoot> {
         // No keyboard avoidance: it slid the whole overlay, frozen image and pins included, up by
         // ~140 pt under the comment keyboard, so taps landed on what was really lower on screen.
         // The card and toolbar move above the keyboard themselves (`keyboardTop`).
-        safeAreaRegions = .container
+        // Not `.container`: SwiftUI then centered this full-screen overlay in the safe
+        // area, which on an unfolded iPhone Duo is 58 pt left and 24 pt up from the real screen.
+        safeAreaRegions = []
     }
 
     @available(*, unavailable)

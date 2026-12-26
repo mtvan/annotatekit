@@ -662,6 +662,8 @@ struct LauncherButton: View {
     @State private var showsIndicator = LauncherButton.hasIntroducedIndicator
     /// The indicator's fade, run on its own ease beside the slide (`indicatorFade`).
     @State private var indicatorOpacity: Double = LauncherButton.hasIntroducedIndicator ? 1 : 0
+    /// True while the pill is being dragged, and false again even when the system takes the touch away.
+    @GestureState private var isDragging = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// The indicator has slid in once this run (owner request): the pill first reads just
@@ -686,8 +688,8 @@ struct LauncherButton: View {
     /// Not in Figma (no motion context for either frame): title and width changes animate so the
     /// pill visibly grows into "4 notes sent" instead of jumping.
     static let statusAnimation: Animation = .snappy(duration: 0.25)
-    /// Not in Figma: the pill springs to a new spot when the app's chrome pushes it (or lets it back).
-    static let placementAnimation: Animation = .spring(duration: 0.4, bounce: 0.2)
+    /// How far a touch travels before it drags the pill instead of tapping it.
+    static let dragThreshold: CGFloat = 6
 
     /// Gap between the status indicator (`StatusIndicator`, always shown, design choice; its color
     /// follows `controller.agentLink`) and the title. Figma 9378:5494 `gap-[8px]`.
@@ -727,8 +729,17 @@ struct LauncherButton: View {
             // which changes with every title; measured here, before `.position` expands the view
             .onGeometryChange(for: CGSize.self) { $0.size } action: { controller.updateLauncherSize($0) }
             .contentShape(Capsule())
-            // Tap only (owner request): the pill can't be dragged; avoidance places it
             .onTapGesture { controller.start() }
+            // Drag the pill anywhere and it stays there. Measured in screen points,
+            // since the pill itself moves under the finger and would make its own points jitter
+            .gesture(
+                DragGesture(minimumDistance: Self.dragThreshold, coordinateSpace: .global)
+                    .updating($isDragging) { _, dragging, _ in dragging = true }
+                    .onChanged { controller.dragLauncher(by: $0.translation) }
+            )
+            .onChange(of: isDragging) { _, dragging in
+                if !dragging { controller.dropLauncher() }
+            }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(status.title)
             .accessibilityValue(ConnectionDot.accessibilityValue(link: link, agent: agent))
@@ -739,7 +750,8 @@ struct LauncherButton: View {
             // maxWidth-only frame grows to the proposal) instead of the pill's
             .frame(maxWidth: maxWidth)
             .position(x: frame.midX, y: frame.midY)
-            .animation(Self.placementAnimation, value: controller.launcherSpot)
+            // A longer title grows away from the nearest side, so the middle moves along with it
+            .animation(Self.statusAnimation, value: controller.launcherPillSize)
     }
 
     /// The dot starts behind the label's first letters (one dot plus its gap to the right of its

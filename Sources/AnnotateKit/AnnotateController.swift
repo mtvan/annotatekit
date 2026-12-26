@@ -28,20 +28,16 @@
 // reply is appended to the session's replies.json off the main thread and shown as answered at once.
 // While a question is open the pill narrates `.question(pin:)`, and annotate mode opens on the notes
 // sheet.
-// The launcher is a pill docked above the home indicator (Figma 9289:1305), or above the keyboard
-// while one is up. While it idles undragged it keeps off the app's bottom chrome: it re-reads the
-// tab bars, toolbars, inputs and `.annotateAvoid()` views there (`LauncherObstacles`) every
-// `placementInterval`, backing off to `placementMaxInterval` while they hold still and parked while
-// annotating or while the app isn't active, and `LauncherAvoidance` lifts it above them or moves it
-// to a side.
-// A drag moves it vertically and wins over avoidance; it fades in once the first layout settles.
+// The launcher is a pill that sits where it was dragged to, in every later run too, and never moves
+// by itself (`LauncherPlace`). Until then it's docked above the home indicator (Figma 9289:1305). It
+// fades in once the first layout settles.
 // The line above the review bar (`reviewHint`) opens on the gestures hint (`isIntro`), then settles on
 // the connection, connected or offline, and follows it from then on.
 // Live scans (taps, sketch attribution) wait until they match the frozen image: SwiftUI's
 // accessibility tree is built right after the bootstrap, and while the comment keyboard is up the
 // app's labeled elements must still sit where they froze (an app may re-lay out for any keyboard;
 // if it did, the scan waits for the keyboard to go). The overlay itself never moves for the
-// keyboard; the card, review bar and launcher pill sit above it. A launch-time start waits for
+// keyboard; the card and review bar sit above it. A launch-time start waits for
 // the first screen the app settles on.
 // Idle cost is near zero: the accessibility tree and `.annotatable()` frame tracking switch on
 // only while annotating, and the text outline is scanned once the tree is warm.
@@ -162,7 +158,10 @@ final class AnnotateController {
 
     private(set) var isActive = false
     private(set) var annotations: [Annotation] = [] {
-        didSet { refreshChrome() }
+        didSet {
+            refreshChrome()
+            keepUnsent()
+        }
     }
     private(set) var selection: SelectionStack?
     private(set) var draft: Draft? {
@@ -172,13 +171,17 @@ final class AnnotateController {
                 draftComment = draft?.annotation.comment ?? ""
             }
             refreshChrome()
+            keepUnsent()
         }
     }
     /// The open pin's comment as typed. Kept out of `draft`, which the overlay, its markers and the
     /// bottom chrome all read: there every keystroke re-ran them; here only the comment card reads
     /// it. `saveDraft` writes it into the pin.
     private var draftComment = "" {
-        didSet { refreshChrome() }
+        didSet {
+            refreshChrome()
+            keepUnsent()
+        }
     }
     /// What the overlay shows: the reply card while answering a question, the comment card while a
     /// pin is open, the review bar otherwise. Stored and reassigned only when it changes, so the views
@@ -190,8 +193,8 @@ final class AnnotateController {
     /// The pill's measured size: its width follows the title, so the hit frame must too.
     /// Starts at the Figma "Annotate" pill (9265:14504) until the view reports.
     private(set) var launcherPillSize = CGSize(width: 104, height: 44)
-    /// Where avoidance put the idle pill: the dock, or clear of the app's bottom chrome.
-    private(set) var launcherSpot: LauncherSpot = .dock
+    /// Where the pill was dragged to; nil (docked) until the first drag.
+    private(set) var launcherPlace: LauncherPlace? = AnnotateController.savedLauncherPlace
     /// False until the overlay's first layout has settled: the pill then fades in where it belongs
     /// instead of popping up with the window.
     private(set) var isLauncherRevealed = false
@@ -245,6 +248,11 @@ final class AnnotateController {
     /// cheap to compare; Send hands them to the bundle writer. Kept with their tile thumbnails, so a
     /// reopened pin's card needn't redraw any.
     @ObservationIgnored private var attachmentImages: [UUID: [AttachedImage]] = [:]
+    /// Saves the unsent notes to disk (`UnsentNotes`); nil once nothing has changed since the last save.
+    @ObservationIgnored private var unsentTask: Task<Void, Never>?
+    @ObservationIgnored private var unsentChanged = false
+    /// Sends still being written: until their bundles are on disk, the saved copy is all there is.
+    @ObservationIgnored private var sendsBeingWritten = 0
     @ObservationIgnored private var touch: TouchTrack?
     /// Fires the hold once a touch has stayed still for `PointerIntent.holdDuration`.
     @ObservationIgnored private var holdTask: Task<Void, Never>?
@@ -258,12 +266,8 @@ final class AnnotateController {
     /// Clears `isIntro` after the hold; a new start cancels it so the hold restarts.
     @ObservationIgnored private var introTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
-    @ObservationIgnored private var avoidance = LauncherAvoidance()
-    @ObservationIgnored private var placementTask: Task<Void, Never>?
-    /// The bottom chrome the last placement check found, and how many checks in a row found it
-    /// unchanged with the pill staying put: the loop backs off while the app holds still.
-    @ObservationIgnored private var lastObstacles: [CGRect]?
-    @ObservationIgnored private var steadyPlacementChecks = 0
+    /// The pill's top-left corner when the drag in progress began.
+    @ObservationIgnored private var launcherDragOrigin: CGPoint?
     @ObservationIgnored private var revealTask: Task<Void, Never>?
     /// Delivery stage haptics. Kept and prepared on Send: a fresh generator per stage can lag the
     /// change it marks, since the Taptic Engine spins down between stages.
@@ -307,22 +311,22 @@ final class AnnotateController {
     static let warmUpTimeout: Double = 0.8
     /// Longest wait for our keyboard to go away before a scan goes ahead anyway.
     static let keyboardTimeout: Double = 0.8
+    /// How long changes gather before the unsent notes are saved: the most typing a killed app loses.
+    static let unsentInterval: Double = 0.3
 
     func configure(options: AnnotateOptions, callerFile: String) {
         self.options = options
         self.callerFile = callerFile
+        restoreUnsent()
         observeLifecycle()
         startPresence()
         resumeDelivery()
-        startPlacementChecks()
     }
 
     func updateLayout(bounds: CGRect, safeInsets: UIEdgeInsets) {
         guard self.bounds != bounds || self.safeInsets != safeInsets else { return }
         if self.bounds != bounds { self.bounds = bounds }
         if self.safeInsets != safeInsets { self.safeInsets = safeInsets }
-        // A rotation or a new safe area moves the dock, so check the chrome around the new one
-        refreshLauncherPlacement()
         scheduleLauncherReveal()
     }
 
@@ -332,8 +336,6 @@ final class AnnotateController {
         guard !isActive else { return }
         launchStart?.cancel()
         launchStart = nil
-        // Nothing moves the pill while annotating, so the chrome walk rests until `stop`
-        stopPlacementChecks()
         // Paid only once someone actually annotates, not on every DEBUG launch
         if options.enablesAccessibilityTree {
             AccessibilityBootstrap.enable()
@@ -378,8 +380,6 @@ final class AnnotateController {
         stopObservingKeyboard()
         AnnotatableRegistry.shared.setCollecting(false)
         window?.deactivate()
-        // The app may have changed under the frozen screen; place the returning pill against it
-        resumePlacementChecks()
     }
 
     /// Launch-time start (`ANNOTATE=1`): freezes the first screen the app settles on instead of
@@ -645,45 +645,122 @@ final class AnnotateController {
 
     /// Saves the draft as a pin, or drops it when there is nothing to act on.
     func saveDraft() {
-        guard var current = draft else { return }
+        guard let current = draft else { return }
         defer { clearDraft() }
-        current.annotation.comment = draftComment
-
-        if current.strokes.isEmpty {
-            current.annotation.sketch = nil
-        } else {
-            if current.annotation.kind == .sketch {
-                // A drawing's pin is framed by what was drawn, not where it started
-                let area = strokeBounds(current.strokes).padded(by: Self.sketchPadding).clipped(to: bounds)
-                current.annotation.frame = AnnotationRect(area)
-                current.annotation.anchor = AnnotationPoint(x: area.midX, y: area.midY)
-                current.annotation.nearbyText = ScreenOutline.nearbyText(for: area, in: elements(for: currentScreen))
-            }
-            let frame = current.annotation.frame.cgRect
-            current.annotation.sketch = Sketch(
-                size: AnnotationSize(frame.size),
-                strokes: current.strokes.map { stroke in
-                    Stroke(tool: stroke.tool, points: stroke.points.map { AnnotationPoint(x: $0.x - frame.minX, y: $0.y - frame.minY) })
-                }
-            )
-        }
-
-        let id = current.annotation.id
+        let pin = finished(current, nearby: current.annotation.kind == .sketch ? elements(for: currentScreen) : [])
+        let id = pin.id
         let hasImages = !current.images.isEmpty
-        guard !current.annotation.isEmpty || hasImages else {
+        guard !pin.isEmpty || hasImages else {
             if !current.isNew { removeAnnotation(id: id) }
             return
         }
         attachmentImages[id] = hasImages ? current.images : nil
         if current.isNew {
-            current.annotation.index = annotations.count + 1
-            annotations.append(current.annotation)
-            if current.annotation.kind == .sketch {
+            annotations.append(pin)
+            if pin.kind == .sketch {
                 attributeSketch(id, drawn: strokeBounds(current.strokes))
             }
         } else if let position = annotations.firstIndex(where: { $0.id == id }) {
-            annotations[position] = current.annotation
+            annotations[position] = pin
         }
+    }
+
+    /// The pin an open draft makes, with its comment as typed and its strokes; a new one gets the
+    /// next number. `nearby` is the outline a drawing takes its nearby text from.
+    private func finished(_ current: Draft, nearby: [ScreenElement]) -> Annotation {
+        var pin = current.annotation
+        pin.comment = draftComment
+        if current.isNew { pin.index = annotations.count + 1 }
+        guard !current.strokes.isEmpty else {
+            pin.sketch = nil
+            return pin
+        }
+        if pin.kind == .sketch {
+            // A drawing's pin is framed by what was drawn, not where it started
+            let area = strokeBounds(current.strokes).padded(by: Self.sketchPadding).clipped(to: bounds)
+            pin.frame = AnnotationRect(area)
+            pin.anchor = AnnotationPoint(x: area.midX, y: area.midY)
+            pin.nearbyText = ScreenOutline.nearbyText(for: area, in: nearby)
+        }
+        let frame = pin.frame.cgRect
+        pin.sketch = Sketch(
+            size: AnnotationSize(frame.size),
+            strokes: current.strokes.map { stroke in
+                Stroke(tool: stroke.tool, points: stroke.points.map { AnnotationPoint(x: $0.x - frame.minX, y: $0.y - frame.minY) })
+            }
+        )
+        return pin
+    }
+
+    // MARK: Unsent notes
+
+    /// Saves the notes to disk soon after a change. Changes while a save waits or runs go into the
+    /// next one, so long typing is saved along the way and saves never overlap.
+    private func keepUnsent() {
+        unsentChanged = true
+        guard unsentTask == nil, sendsBeingWritten == 0 else { return }
+        unsentTask = Task { [weak self] in
+            while let self, self.unsentChanged, self.sendsBeingWritten == 0 {
+                try? await Task.sleep(for: .seconds(Self.unsentInterval))
+                // Send may have gone out during the wait
+                guard self.sendsBeingWritten == 0 else { break }
+                self.unsentChanged = false
+                let notes = self.unsentNotes()
+                await Task.detached(priority: .userInitiated) { notes.save() }.value
+            }
+            self?.unsentTask = nil
+        }
+    }
+
+    /// The saved pins plus the open one as it would be saved now.
+    private func unsentNotes() -> UnsentNotes {
+        var notes = UnsentNotes()
+        var images = attachmentImages
+        notes.annotations = annotations
+        if let draft {
+            let pin = finished(draft, nearby: screens[currentScreen]?.elements ?? [])
+            if !pin.isEmpty || !draft.images.isEmpty {
+                images[pin.id] = draft.images
+                if let position = notes.annotations.firstIndex(where: { $0.id == pin.id }) {
+                    notes.annotations[position] = pin
+                } else {
+                    notes.annotations.append(pin)
+                }
+            }
+        }
+        let pinned = Set(notes.annotations.map(\.screen))
+        notes.screens = screens.values.filter { pinned.contains($0.index) }.map {
+            UnsentNotes.Screen(index: $0.index, capturedAt: $0.capturedAt, image: $0.image, thumbnail: $0.thumbnail, elements: $0.elements)
+        }
+        let ids = Set(notes.annotations.map(\.id))
+        notes.attachments = images.filter { ids.contains($0.key) && !$0.value.isEmpty }
+            .mapValues { $0.map { UnsentNotes.Attachment(id: $0.id, image: $0.image) } }
+        return notes
+    }
+
+    /// Brings back the notes an install, a crash or a kill interrupted. The pill counts them, and
+    /// Annotate shows them again on the screen they were made on.
+    private func restoreUnsent() {
+        guard annotations.isEmpty, screens.isEmpty, let notes = UnsentNotes.load() else { return }
+        // Killed right after a Send, the saved copy can still hold what went out
+        let output = outputDirectory()
+        let sent = SessionInbox.sessionIDs(in: output).last.flatMap { try? SessionInbox.loadSession(id: $0, in: output) }
+        let sentIDs = Set(sent?.annotations.map(\.id) ?? [])
+        var pins = notes.annotations.filter { !sentIDs.contains($0.id) }
+        for position in pins.indices { pins[position].index = position + 1 }
+        let pinned = Set(pins.map(\.screen))
+        for screen in notes.screens where pinned.contains(screen.index) {
+            screens[screen.index] = CapturedScreen(index: screen.index, capturedAt: screen.capturedAt, image: screen.image,
+                                                   thumbnail: screen.thumbnail, elements: screen.elements)
+        }
+        for pin in pins {
+            attachmentImages[pin.id] = notes.attachments[pin.id]?.map { saved in
+                let side = min(saved.image.size.width, saved.image.size.height), share = min(1, 192 / max(side, 1))
+                let small = CGSize(width: saved.image.size.width * share, height: saved.image.size.height * share)
+                return AttachedImage(id: saved.id, image: saved.image, thumbnail: saved.image.preparingThumbnail(of: small) ?? saved.image)
+            }
+        }
+        annotations = pins
     }
 
     /// Esc: closes the card without saving; a reopened pin stays as it was.
@@ -943,6 +1020,8 @@ final class AnnotateController {
             attachments: attachmentImages.filter { outgoingIDs.contains($0.key) }.mapValues { $0.map(\.image) }
         )
 
+        // Their saved copy stays until the bundle is written
+        sendsBeingWritten += 1
         // These pins are the ones the agent will report on; the previous Send's results are gone
         lastSend = SentBatch(sessionID: job.sessionID, output: job.outputDirectory, pins: outgoing, sentAt: Date())
         // The Send this replaces is history now
@@ -990,6 +1069,9 @@ final class AnnotateController {
                 BundleRenderer.write(job, progress: report)
             }.value
             guard let self else { return }
+            self.sendsBeingWritten -= 1
+            // After a failed write the saved copy stays, and the next launch brings the notes back
+            if outcome.error == nil { self.keepUnsent() }
             // A failed write's prompt is the user's only copy of it, so it's copied even when a newer
             // Send superseded this one. The opt-in copy of a successful write is skipped once
             // superseded, so it can't clobber the newer Send's prompt.
@@ -1044,25 +1126,14 @@ final class AnnotateController {
     static let barHeight: CGFloat = 52
     /// Launcher pill height, Figma 9265:14504 (`h-[44px]`; it wins over py-8 + the 22pt line).
     static let launcherHeight: CGFloat = 44
-    /// Gap between the pill and the keyboard while one is up. No Figma frame: the 8pt the comment
-    /// card keeps (9276:27184). Without a keyboard the pill sits on `screenChromeBottom`, which is
-    /// Figma 9289:1305's `pb-[34px]` on a phone with a home indicator.
-    static let launcherKeyboardGap: CGFloat = 8
-    /// Closest the pill gets to the screen's sides, Figma container 9289:1305 (`px-[34px]`): it caps
-    /// the pill's width (a long agent message truncates against it) and places a side spot.
+    /// Room a long title leaves at the screen's sides, Figma container 9289:1305 (`px-[34px]`).
     static let launcherSideInset: CGFloat = 34
-    /// Seconds between re-checks of the app's bottom chrome while the pill idles and something just
-    /// changed. No Figma source: soon enough after a screen change that a pill on a new tab bar isn't
-    /// noticed, and `LauncherAvoidance.settleChecks` settles at this pace.
-    static let placementInterval: Double = 1
-    /// Longest wait between re-checks: the interval doubles while checks keep finding the same chrome,
-    /// since each one walks the app's views on the main thread. No Figma source.
-    static let placementMaxInterval: Double = 5
+    /// How close to the screen's edges the pill can be dragged (the safe area's top wins over it).
+    static let launcherEdgeGap: CGFloat = 8
     /// Extra touch slop around the pill on every side, so a near miss still opens annotate mode.
     static let launcherHitSlop: CGFloat = 4
 
-    /// Lowest y the keyboard-docked chrome (comment and reply cards, toasts, the
-    /// launcher) may reach: above the home indicator, or above the keyboard while it's up.
+    /// Lowest y the keyboard-docked chrome (comment and reply cards, toasts) may reach: above the home indicator, or above the keyboard while it's up.
     var chromeBottom: CGFloat {
         keyboardTop.map { min($0, screenChromeBottom) } ?? screenChromeBottom
     }
@@ -1132,11 +1203,40 @@ final class AnnotateController {
         ))
     }
 
-    /// The pill in overlay points: docked above the keyboard while one is up (the keyboard wins over
-    /// avoidance), else at the spot avoidance picked: the dock on `screenChromeBottom`, or clear of
-    /// the app's chrome. People can't move it (owner request: dragging jittered).
+    /// The pill in overlay points: where it was dragged to, else docked on `screenChromeBottom`.
+    /// Nothing else moves it, a keyboard included.
     var launcherFrame: CGRect {
-        LauncherAvoidance.frame(for: isKeyboardUp ? .dock : launcherSpot, in: launcherLayout)
+        let size = CGSize(width: min(launcherPillSize.width, max(bounds.width - Self.launcherSideInset * 2, 0)), height: Self.launcherHeight)
+        guard let launcherPlace else {
+            return CGRect(origin: CGPoint(x: bounds.midX - size.width / 2, y: screenChromeBottom - size.height), size: size)
+        }
+        return CGRect(origin: launcherPlace.origin(in: launcherRoom(for: size)), size: size)
+    }
+
+    private func launcherRoom(for size: CGSize) -> CGRect {
+        LauncherPlace.room(for: size, on: bounds, top: safeInsets.top, gap: Self.launcherEdgeGap)
+    }
+
+    /// Follows the finger, stopping at the screen's edges.
+    func dragLauncher(by translation: CGSize) {
+        let frame = launcherFrame
+        let origin = launcherDragOrigin ?? frame.origin
+        launcherDragOrigin = origin
+        let moved = CGPoint(x: origin.x + translation.width, y: origin.y + translation.height)
+        launcherPlace = LauncherPlace(origin: moved, in: launcherRoom(for: frame.size))
+    }
+
+    /// The pill stays where it was let go, in every later run too.
+    func dropLauncher() {
+        launcherDragOrigin = nil
+        guard let launcherPlace else { return }
+        UserDefaults.standard.set([launcherPlace.x, launcherPlace.y], forKey: Self.launcherPlaceKey)
+    }
+
+    private static let launcherPlaceKey = "AnnotateLauncherPlace"
+    private static var savedLauncherPlace: LauncherPlace? {
+        guard let saved = UserDefaults.standard.array(forKey: launcherPlaceKey) as? [Double], saved.count == 2 else { return nil }
+        return LauncherPlace(x: saved[0], y: saved[1])
     }
 
     /// Touch target the overlay window accepts while annotate mode is off.
@@ -1146,94 +1246,21 @@ final class AnnotateController {
     }
 
     /// The pill's measured size from the view. Equal sizes are dropped: every write would
-    /// invalidate `launcherFrame` readers even when nothing moved. A new title can make the pill
-    /// wide enough to reach the app's chrome, so the placement is checked again.
+    /// invalidate `launcherFrame` readers even when nothing moved.
     func updateLauncherSize(_ size: CGSize) {
         guard launcherPillSize != size else { return }
         launcherPillSize = size
-        refreshLauncherPlacement()
-    }
-
-    /// Re-reads the app's bottom chrome and moves the idle pill clear of it (LauncherButton springs
-    /// it there). Only while idle with no keyboard up: the keyboard wins, and nothing moves while
-    /// annotating.
-    func refreshLauncherPlacement() {
-        guard options.showsLauncher, !isActive, !isKeyboardUp,
-              let window, bounds.width > 0, UIApplication.shared.applicationState == .active else { return }
-        let layout = launcherLayout
-        let obstacles = LauncherObstacles.scan(band: layout.band, overlay: window)
-        let spot = avoidance.update(layout, obstacles: obstacles)
-        // Any change (new chrome, the pill moving) brings the re-check back to its fastest
-        steadyPlacementChecks = obstacles == lastObstacles && spot == launcherSpot ? steadyPlacementChecks + 1 : 0
-        lastObstacles = obstacles
-        if launcherSpot != spot { launcherSpot = spot }
-    }
-
-    /// The pill's size and the room it has: docked on `screenChromeBottom` (or above the keyboard),
-    /// no closer than `launcherSideInset` to the sides, no higher than the safe area.
-    private var launcherLayout: LauncherAvoidance.Layout {
-        LauncherAvoidance.Layout(
-            bounds: bounds,
-            pillSize: CGSize(width: launcherPillSize.width, height: Self.launcherHeight),
-            dockBottom: launcherDockBottom,
-            topLimit: safeBounds.minY,
-            sideInset: Self.launcherSideInset
-        )
-    }
-
-    /// The docked pill's bottom edge: on the review bar's bottom edge (`screenChromeBottom`), or
-    /// `launcherKeyboardGap` above the keyboard while one is up.
-    private var launcherDockBottom: CGFloat {
-        isKeyboardUp ? chromeBottom - Self.launcherKeyboardGap : screenChromeBottom
-    }
-
-    /// The re-check loop while the pill idles in an active app: `start` and resigning active park it,
-    /// `stop` and becoming active resume it, and `refreshLauncherPlacement` still skips a tick with
-    /// nothing to do. `checkingFirst` is false when the caller has just checked.
-    private func startPlacementChecks(checkingFirst: Bool = true) {
-        guard options.showsLauncher, placementTask == nil else { return }
-        placementTask = Task { [weak self] in
-            var checks = checkingFirst
-            while !Task.isCancelled {
-                if checks { self?.refreshLauncherPlacement() }
-                checks = true
-                guard let delay = self?.placementDelay else { return }
-                try? await Task.sleep(for: .seconds(delay))
-            }
-        }
-    }
-
-    private func stopPlacementChecks() {
-        placementTask?.cancel()
-        placementTask = nil
-    }
-
-    /// Checks at once and restarts the loop at its fastest: the screen may have changed while it was
-    /// parked.
-    private func resumePlacementChecks() {
-        guard !isActive else { return }
-        steadyPlacementChecks = 0
-        refreshLauncherPlacement()
-        startPlacementChecks(checkingFirst: false)
-    }
-
-    /// `placementInterval` after a change, doubling with each check that finds the same chrome, up to
-    /// `placementMaxInterval`.
-    private var placementDelay: Double {
-        min(Self.placementInterval * Double(1 << min(steadyPlacementChecks, 8)), Self.placementMaxInterval)
     }
 
     /// Once, after the first real layout: wait for the app's first settled screen (past its launch
-    /// screen and splash, like a launch-time start), place the pill against it, then let it fade in
-    /// (OverlayRoot animates the reveal), so it appears where it stays. This runs on every DEBUG
-    /// launch, so it samples at `LaunchSettle.revealInterval` and gives up by `reveal`'s timeout; the
-    /// placement checks correct a pill revealed early.
+    /// screen and splash, like a launch-time start), then let the pill fade in (OverlayRoot animates
+    /// the reveal). This runs on every DEBUG launch, so it samples at `LaunchSettle.revealInterval`
+    /// and gives up by `reveal`'s timeout.
     private func scheduleLauncherReveal() {
         guard !isLauncherRevealed, revealTask == nil, bounds.width > 0 else { return }
         revealTask = Task { [weak self] in
             await self?.waitForSettledScreen(.reveal, every: LaunchSettle.revealInterval)
             guard let self, !Task.isCancelled else { return }
-            self.refreshLauncherPlacement()
             self.isLauncherRevealed = true
         }
     }
@@ -1579,8 +1606,6 @@ final class AnnotateController {
         let newTop: CGFloat? = top < restingTop - 1 ? top : nil
         guard keyboardTop != newTop else { return }
         keyboardTop = newTop
-        // Back from the keyboard dock: place the pill against the app's chrome again
-        if newTop == nil { refreshLauncherPlacement() }
     }
 
     private func stopObservingKeyboard() {
@@ -1765,8 +1790,7 @@ final class AnnotateController {
     }
 
     /// Presence pauses in the background: nobody sees the dot, and on a device a stale `app.json`
-    /// is what tells the Mac to poll slowly. Placement checks rest while the app isn't active;
-    /// becoming active re-checks the pill's placement and resumes them.
+    /// is what tells the Mac to poll slowly.
     private func observeLifecycle() {
         guard lifecycleObservers.isEmpty else { return }
         let center = NotificationCenter.default
@@ -1776,14 +1800,6 @@ final class AnnotateController {
             },
             center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.startPresence() }
-            },
-            // Back from the app switcher or a system alert, the screen may have changed meanwhile
-            center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.resumePlacementChecks() }
-            },
-            // Inactive or in the background, every check would be skipped: rest the loop instead
-            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.stopPlacementChecks() }
             }
         ]
     }

@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Changes in this fork ([mtvan/annotatekit](https://github.com/mtvan/annotatekit)), on top of 1.0.0.
+
+### Added
+- Unsent notes are saved on the device as they're written, the open one included, and come back at
+  the next launch. They were kept in memory only, so installing a new build, a crash or a kill
+  wiped them.
+- The launcher pill can be dragged anywhere, and it's still there in later runs.
+
+### Removed
+- The launcher pill no longer moves by itself to keep off tab bars, toolbars, inputs and the
+  keyboard. `annotateAvoid()`, which tagged views for it, is gone: delete any calls.
+
+### Fixed
+- On an unfolded iPhone Duo the frozen screen and its pins were drawn 58 pt left and 24 pt up from
+  the real screen, so a note could name the wrong view.
+
 ## [1.0.0] - 2026-11-03
 
 First stable release: the public API (`Annotate.install`, `AnnotateOptions`, `AnnotateBridge`, the CLI

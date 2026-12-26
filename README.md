@@ -14,6 +14,11 @@ prompts for your coding agent. Tap, draw, and send to Claude, Codex, Cursor, or 
 Works with SwiftUI, UIKit, [React Native and Expo](#react-native-and-expo), on device and in the
 simulator. Everything is behind `#if DEBUG`, so Release builds carry none of it.
 
+> **This is a fork** of [ooolzhas/annotatekit](https://github.com/ooolzhas/annotatekit) 1.0.0. Unsent notes
+> survive reinstalls and crashes, the Annotate button can be dragged and stays where you put it, and notes
+> line up on an unfolded iPhone Duo. To get these changes, add the Swift package from
+> `https://github.com/mtvan/annotatekit`. The plugin, the CLI and the npm package below are the original's.
+
 ## Install
 
 Tell your agent:

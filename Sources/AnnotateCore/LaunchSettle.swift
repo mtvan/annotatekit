@@ -20,8 +20,7 @@ public struct LaunchSettle: Sendable, Equatable {
     public static let revealInterval: Double = 0.5
 
     /// When the launcher pill first fades in: the same splash rules, at most 3 s of sampling at
-    /// `revealInterval` (7 samples instead of up to 41). Not in Figma: a pill that shows a little
-    /// early only lands on the dock before the placement checks move it.
+    /// `revealInterval` (7 samples instead of up to 41). Not in Figma.
     public static let reveal = LaunchSettle(timeout: 3)
 
     /// Never start earlier than this many seconds after the overlay attached.
